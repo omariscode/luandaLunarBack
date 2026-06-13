@@ -1,32 +1,60 @@
+import json
 import requests
-from run import app, db
+from datetime import datetime, timedelta
+from app_setup import app, db
 from sqlalchemy import func
-from datetime import datetime
-from flask  import jsonify, request
-from models import Zone, HospitalReport, Hospital
+from flask import jsonify, request
+from models import Zone, EnvironmentReport, MalariaAlert
+from risk_engine import calcular_score
+
 
 @app.route("/zones", methods=["GET"])
 def get_zones():
     zones = Zone.query.all()
-    return jsonify([{"id": z.id, "nome": z.nome, "latitude": z.latitude, "longitude": z.longitude} for z in zones])
+    return jsonify([
+        {
+            "id": z.id,
+            "nome": z.nome,
+            "latitude": z.latitude,
+            "longitude": z.longitude,
+            "elevacao": z.elevacao,
+            "densidade_populacional": z.densidade_populacional,
+            "tipo_zona": z.tipo_zona,
+            "data_criacao": z.data_criacao.isoformat() if z.data_criacao else None
+        }
+        for z in zones
+    ])
+
 
 @app.route("/zones", methods=["POST"])
 def create_zone():
     data = request.json
-    new_zone = Zone(
+    zone = Zone(
         nome=data.get("nome"),
         latitude=data.get("latitude"),
-        longitude=data.get("longitude")
+        longitude=data.get("longitude"),
+        elevacao=data.get("elevacao"),
+        densidade_populacional=data.get("densidade_populacional"),
+        tipo_zona=data.get("tipo_zona"),
     )
-    db.session.add(new_zone)
+    db.session.add(zone)
     db.session.commit()
-    return jsonify({"message": "Zona criada com sucesso", "id": new_zone.id})
+    return jsonify({"message": "Zona criada", "id": zone.id}), 201
 
 
 @app.route("/zones/<int:zone_id>", methods=["GET"])
 def get_zone(zone_id):
     zone = Zone.query.get_or_404(zone_id)
-    return jsonify({"id": zone.id, "nome": zone.nome, "latitude": zone.latitude, "longitude": zone.longitude})
+    return jsonify({
+        "id": zone.id,
+        "nome": zone.nome,
+        "latitude": zone.latitude,
+        "longitude": zone.longitude,
+        "elevacao": zone.elevacao,
+        "densidade_populacional": zone.densidade_populacional,
+        "tipo_zona": zone.tipo_zona,
+        "data_criacao": zone.data_criacao.isoformat() if zone.data_criacao else None
+    })
 
 
 @app.route("/zones/<int:zone_id>", methods=["PUT"])
@@ -36,7 +64,9 @@ def update_zone(zone_id):
     zone.nome = data.get("nome", zone.nome)
     zone.latitude = data.get("latitude", zone.latitude)
     zone.longitude = data.get("longitude", zone.longitude)
-    zone.data_atualizacao = datetime.utcnow()
+    zone.elevacao = data.get("elevacao", zone.elevacao)
+    zone.densidade_populacional = data.get("densidade_populacional", zone.densidade_populacional)
+    zone.tipo_zona = data.get("tipo_zona", zone.tipo_zona)
     db.session.commit()
     return jsonify({"message": "Zona atualizada"})
 
@@ -48,199 +78,319 @@ def delete_zone(zone_id):
     db.session.commit()
     return jsonify({"message": "Zona removida"})
 
-@app.route('/reports', methods=['GET'])
-def get_reports():
-    reports = HospitalReport.query.all()
 
-    return jsonify([
-        {
-            "id": r.id,
-            "hospital": r.hospital_id,
-            "zona": r.zona_id,
-            "doenca": r.doenca,
-            "risco": r.nivel_risco,
-            "confirmados": r.casos_confirmados,
-            "observacoes": r.observacoes,
-
-
-        } for r in reports
-    ])
-
-@app.route('/hospital', methods=['POST'])
-def register_hospital():
-    data = request.json
-
-    new_hospital = Hospital(nome=data.get('name'), localizacao=data.get('localizacao'), contato=data.get('contato'))
-    db.session.add(new_hospital)
-    db.session.commit()
-
-    return jsonify({"message": "Hospital added"}, 201)
-
-@app.route("/zones/<int:zone_id>/reports", methods=["POST"])
-def create_report(zone_id):
-    zone = Zone.query.get_or_404(zone_id)
-    data = request.json
-    report = HospitalReport(
-        zona_id=zone.id,
-        hospital_nome=data.get("hospital_nome"),
-        doenca=data.get("doenca"),
-        nivel_risco=data.get("nivel_risco"),
-        casos_confirmados=data.get("casos_confirmados", 0),
-        observacoes=data.get("observacoes")
+def _criar_alerta(zone, score, nivel, fatores):
+    alerta = MalariaAlert(
+        zone_id=zone.id,
+        score_risco=score,
+        nivel_risco=nivel,
+        mensagem=(
+            f"Alerta de MALÁRIA em {zone.nome}: risco {nivel.upper()} "
+            f"(score {score}/100). Factores críticos: "
+            + ", ".join(
+                f"[{k}] ({v['descricao']})"
+                for k, v in fatores.items()
+                if v.get("score") and v["score"] >= 30
+            )
+        ),
+        fatores_risco=json.dumps(fatores, ensure_ascii=False),
     )
-    db.session.add(report)
-    db.session.commit()
-    return jsonify({"message": "Relatório criado", "id": report.id})
+    db.session.add(alerta)
+    return alerta
 
 
-@app.route("/reports/<int:report_id>", methods=["GET"])
-def get_report(report_id):
-    r = HospitalReport.query.get_or_404(report_id)
-
-    return jsonify({
-        "id": r.id,
-        "zona_id": r.zona_id,
-        "hospital_nome": r.hospital_nome,
-        "doenca": r.doenca,
-        "nivel_risco": r.nivel_risco,
-        "casos_confirmados": r.casos_confirmados,
-        "latitude": r.latitude,
-        "longitude": r.longitude,
-        "observacoes": r.observacoes,
-        "data_envio": r.data_envio
-    })
-
-@app.route("/zones/<int:zone_id>/statistics", methods=["GET"])
-def zone_statistics(zone_id):
+@app.route("/zones/<int:zone_id>/collect/nasa", methods=["POST"])
+def collect_nasa(zone_id):
     zone = Zone.query.get_or_404(zone_id)
+    if not zone.latitude or not zone.longitude:
+        return jsonify({"error": "Zona sem coordenadas"}), 400
 
-    stats = (
-        db.session.query(
-            HospitalReport.doenca,
-            func.count(HospitalReport.id).label("total_reports"),
-            func.sum(HospitalReport.casos_confirmados).label("total_casos")
-        )
-        .filter(HospitalReport.zona_id == zone_id)
-        .group_by(HospitalReport.doenca)
-        .all()
-    )
-
-    data = [
-        {"doenca": s.doenca, "relatorios": s.total_reports, "casos_confirmados": s.total_casos or 0}
-        for s in stats
-    ]
-
-    return jsonify({
-        "zona": zone.nome,
-        "estatisticas": data
-    })
-
-@app.route("/zones/<int:zone_id>/risks", methods=["GET"])
-def zone_risk(zone_id):
-    zone = Zone.query.get_or_404(zone_id)
-
-    risks = (
-        db.session.query(
-            HospitalReport.doenca,
-            HospitalReport.nivel_risco,
-            func.count(HospitalReport.id).label("ocorrencias")
-        )
-        .filter(HospitalReport.zona_id == zone_id)
-        .group_by(HospitalReport.doenca, HospitalReport.nivel_risco)
-        .all()
-    )
-
-    result = {}
-    for doenca, nivel, count in risks:
-        if doenca not in result:
-            result[doenca] = {"baixo": 0, "medio": 0, "alto": 0}
-        result[doenca][nivel] = count
-
-    consolidated = []
-    for doenca, contagem in result.items():
-        max_nivel = max(contagem, key=contagem.get)
-        consolidated.append({
-            "doenca": doenca,
-            "risco_consolidado": max_nivel,
-            "detalhe": contagem
-        })
-
-    return jsonify({
-        "zona": zone.nome,
-        "risco_consolidado": consolidated
-    })
-
-@app.route("/statistics/global", methods=["GET"])
-def global_statistics():
-    stats = (
-        db.session.query(
-            HospitalReport.doenca,
-            func.count(HospitalReport.id).label("total_reports"),
-            func.sum(HospitalReport.casos_confirmados).label("total_casos")
-        )
-        .group_by(HospitalReport.doenca)
-        .all()
-    )
-
-    data = [
-        {"doenca": s.doenca, "relatorios": s.total_reports, "casos_confirmados": s.total_casos or 0}
-        for s in stats
-    ]
-
-    return jsonify({
-        "estatisticas_globais": data
-    })
-
-@app.route("/zones/<int:zone_id>/import/nasa", methods=["POST"])
-def import_nasa_data(zone_id):
-    zone = Zone.query.get_or_404(zone_id)
-    lat, lon = zone.latitude, zone.longitude
+    hoje = datetime.utcnow()
+    fim = hoje.strftime("%Y%m%d")
+    inicio = (hoje - timedelta(days=30)).strftime("%Y%m%d")
 
     url = "https://power.larc.nasa.gov/api/temporal/daily/point"
     params = {
-        "parameters": "T2M,PRECTOTCORR",
-        "start": "20250901",
-        "end": "20250930",
-        "latitude": lat,
-        "longitude": lon,
+        "parameters": "T2M,T2M_MAX,T2M_MIN,PRECTOTCORR",
+        "start": inicio,
+        "end": fim,
+        "latitude": zone.latitude,
+        "longitude": zone.longitude,
         "community": "RE",
-        "format": "JSON"
+        "format": "JSON",
     }
 
-    data = requests.get(url, params=params).json()
+    try:
+        resp = requests.get(url, params=params, timeout=30)
+        resp.raise_for_status()
+        dados = resp.json()
+    except Exception as e:
+        return jsonify({"error": f"Erro ao buscar dados NASA: {str(e)}"}), 502
 
-    temperaturas = data["properties"]["parameter"]["T2M"]
-    precipitacoes = data["properties"]["parameter"]["PRECTOTCORR"]
+    parametros = dados["properties"]["parameter"]
+    temperaturas = parametros.get("T2M", {})
+    temps_max = parametros.get("T2M_MAX", {})
+    temps_min = parametros.get("T2M_MIN", {})
+    precipitacoes = parametros.get("PRECTOTCORR", {})
 
-    temp_media = sum(temperaturas.values()) / len(temperaturas)
-    chuva_media = sum(precipitacoes.values()) / len(precipitacoes)
+    if not temperaturas:
+        return jsonify({"error": "Sem dados de temperatura"}), 502
 
-    if temp_media >= 28 and chuva_media >= 10:
-        risco = "alto"
-    elif temp_media >= 25 and chuva_media >= 5:
-        risco = "medio"
-    else:
-        risco = "baixo"
+    temp_media = sum(v for v in temperaturas.values() if v is not None) / len(temperaturas)
+    temp_max = sum(v for v in temps_max.values() if v is not None) / len(temps_max) if temps_max else None
+    temp_min = sum(v for v in temps_min.values() if v is not None) / len(temps_min) if temps_min else None
+    chuva_total = sum(v for v in precipitacoes.values() if v is not None)
 
-    report = HospitalReport(
-        zona_id=zone.id,
-        hospital_nome="NASA",
-        doenca="dengue",
-        nivel_risco=risco,
-        casos_confirmados=0,
-        latitude=lat,
-        longitude=lon,
-        observacoes=f"Temp média: {temp_media:.1f}°C, Chuva média: {chuva_media:.1f}mm"
+    score, nivel, fatores, pesos = calcular_score(
+        temperatura_media=temp_media,
+        precipitacao=chuva_total,
+        elevacao=zone.elevacao,
     )
 
+    report = EnvironmentReport(
+        zone_id=zone.id,
+        temperatura_media=round(temp_media, 2),
+        temperatura_min=round(temp_min, 2) if temp_min else None,
+        temperatura_max=round(temp_max, 2) if temp_max else None,
+        precipitacao=round(chuva_total, 2),
+        elevacao=zone.elevacao,
+        score_risco=score,
+        nivel_risco=nivel,
+        fonte="nasa",
+    )
     db.session.add(report)
+
+    if nivel in ("alto", "critico"):
+        _criar_alerta(zone, score, nivel, fatores)
+
     db.session.commit()
 
     return jsonify({
-        "message": "Relatório automático criado com base nos dados da NASA POWER API",
+        "message": "Dados NASA coletados",
         "zona": zone.nome,
-        "nivel_risco": risco,
-        "temp_media": round(temp_media, 2),
-        "chuva_media": round(chuva_media, 2)
+        "temperatura_media": round(temp_media, 2),
+        "temp_max": round(temp_max, 2) if temp_max else None,
+        "temp_min": round(temp_min, 2) if temp_min else None,
+        "precipitacao_total_mm": round(chuva_total, 2),
+        "score_risco": score,
+        "nivel_risco": nivel,
+        "fatores": fatores,
     })
 
+
+@app.route("/zones/<int:zone_id>/collect/openmeteo", methods=["POST"])
+def collect_openmeteo(zone_id):
+    zone = Zone.query.get_or_404(zone_id)
+    if not zone.latitude or not zone.longitude:
+        return jsonify({"error": "Zona sem coordenadas"}), 400
+
+    hoje = datetime.utcnow()
+    fim = hoje.strftime("%Y-%m-%d")
+    inicio = (hoje - timedelta(days=30)).strftime("%Y-%m-%d")
+
+    url = "https://api.open-meteo.com/v1/archive"
+    params = {
+        "latitude": zone.latitude,
+        "longitude": zone.longitude,
+        "start_date": inicio,
+        "end_date": fim,
+        "daily": "temperature_2m_mean,temperature_2m_max,temperature_2m_min,precipitation_sum,relative_humidity_2m_mean",
+        "timezone": "Africa/Luanda",
+    }
+
+    try:
+        resp = requests.get(url, params=params, timeout=30)
+        resp.raise_for_status()
+        dados = resp.json()
+    except Exception as e:
+        return jsonify({"error": f"Erro ao buscar dados Open-Meteo: {str(e)}"}), 502
+
+    daily = dados.get("daily", {})
+    temps = [v for v in daily.get("temperature_2m_mean", []) if v is not None]
+    temps_max = [v for v in daily.get("temperature_2m_max", []) if v is not None]
+    temps_min = [v for v in daily.get("temperature_2m_min", []) if v is not None]
+    chuvas = [v for v in daily.get("precipitation_sum", []) if v is not None]
+    hums = [v for v in daily.get("relative_humidity_2m_mean", []) if v is not None]
+
+    if not temps:
+        return jsonify({"error": "Sem dados climáticos"}), 502
+
+    temp_media = sum(temps) / len(temps)
+    temp_max = sum(temps_max) / len(temps_max) if temps_max else None
+    temp_min = sum(temps_min) / len(temps_min) if temps_min else None
+    chuva_total = sum(chuvas) if chuvas else 0
+    hum_media = sum(hums) / len(hums) if hums else None
+
+    score, nivel, fatores, pesos = calcular_score(
+        temperatura_media=temp_media,
+        precipitacao=chuva_total,
+        humidade=hum_media,
+        elevacao=zone.elevacao,
+    )
+
+    report = EnvironmentReport(
+        zone_id=zone.id,
+        temperatura_media=round(temp_media, 2),
+        temperatura_min=round(temp_min, 2) if temp_min else None,
+        temperatura_max=round(temp_max, 2) if temp_max else None,
+        precipitacao=round(chuva_total, 2),
+        humidade=round(hum_media, 2) if hum_media else None,
+        elevacao=zone.elevacao,
+        score_risco=score,
+        nivel_risco=nivel,
+        fonte="openmeteo",
+    )
+    db.session.add(report)
+
+    if nivel in ("alto", "critico"):
+        _criar_alerta(zone, score, nivel, fatores)
+
+    db.session.commit()
+
+    return jsonify({
+        "message": "Dados Open-Meteo coletados",
+        "zona": zone.nome,
+        "temperatura_media": round(temp_media, 2),
+        "precipitacao_total_mm": round(chuva_total, 2),
+        "humidade_media": round(hum_media, 2) if hum_media else None,
+        "score_risco": score,
+        "nivel_risco": nivel,
+        "fatores": fatores,
+    })
+
+
+@app.route("/zones/<int:zone_id>/manual-report", methods=["POST"])
+def manual_report(zone_id):
+    zone = Zone.query.get_or_404(zone_id)
+    data = request.json
+
+    score, nivel, fatores, pesos = calcular_score(
+        temperatura_media=data.get("temperatura_media"),
+        precipitacao=data.get("precipitacao"),
+        humidade=data.get("humidade"),
+        agua_parada=data.get("agua_parada"),
+        ndvi=data.get("ndvi"),
+        saneamento=data.get("saneamento"),
+        elevacao=data.get("elevacao", zone.elevacao),
+    )
+
+    report = EnvironmentReport(
+        zone_id=zone.id,
+        temperatura_media=data.get("temperatura_media"),
+        precipitacao=data.get("precipitacao"),
+        humidade=data.get("humidade"),
+        ndvi=data.get("ndvi"),
+        proximidade_agua=data.get("proximidade_agua"),
+        elevacao=data.get("elevacao", zone.elevacao),
+        agua_parada=data.get("agua_parada"),
+        saneamento=data.get("saneamento"),
+        lixo_acumulado=data.get("lixo_acumulado"),
+        score_risco=score,
+        nivel_risco=nivel,
+        fonte="manual",
+    )
+    db.session.add(report)
+
+    if nivel in ("alto", "critico"):
+        _criar_alerta(zone, score, nivel, fatores)
+
+    db.session.commit()
+
+    return jsonify({
+        "message": "Relatório manual registado",
+        "zona": zone.nome,
+        "score_risco": score,
+        "nivel_risco": nivel,
+        "fatores": fatores,
+    }), 201
+
+
+@app.route("/zones/<int:zone_id>/risk", methods=["GET"])
+def zone_risk(zone_id):
+    zone = Zone.query.get_or_404(zone_id)
+
+    ultimo_report = (
+        EnvironmentReport.query
+        .filter_by(zone_id=zone_id)
+        .order_by(EnvironmentReport.data_coleta.desc())
+        .first()
+    )
+
+    ultimo_alerta = (
+        MalariaAlert.query
+        .filter_by(zone_id=zone_id)
+        .order_by(MalariaAlert.data_alerta.desc())
+        .first()
+    )
+
+    historico = (
+        EnvironmentReport.query
+        .filter_by(zone_id=zone_id)
+        .order_by(EnvironmentReport.data_coleta.desc())
+        .limit(30)
+        .all()
+    )
+
+    return jsonify({
+        "zona": zone.nome,
+        "risco_atual": {
+            "score": ultimo_report.score_risco if ultimo_report else None,
+            "nivel": ultimo_report.nivel_risco if ultimo_report else None,
+            "fonte": ultimo_report.fonte if ultimo_report else None,
+            "ultima_coleta": ultimo_report.data_coleta.isoformat() if ultimo_report else None,
+        },
+        "ultimo_alerta": {
+            "nivel": ultimo_alerta.nivel_risco if ultimo_alerta else None,
+            "mensagem": ultimo_alerta.mensagem if ultimo_alerta else None,
+            "data": ultimo_alerta.data_alerta.isoformat() if ultimo_alerta else None,
+        } if ultimo_alerta else None,
+        "historico": [
+            {
+                "score": r.score_risco,
+                "nivel": r.nivel_risco,
+                "fonte": r.fonte,
+                "data": r.data_coleta.isoformat(),
+            }
+            for r in historico
+        ],
+    })
+
+
+@app.route("/risk-map", methods=["GET"])
+def risk_map():
+    subquery = (
+        db.session.query(
+            EnvironmentReport.zone_id,
+            func.max(EnvironmentReport.data_coleta).label("max_data")
+        )
+        .group_by(EnvironmentReport.zone_id)
+        .subquery()
+    )
+
+    reports = (
+        db.session.query(EnvironmentReport)
+        .join(
+            subquery,
+            (EnvironmentReport.zone_id == subquery.c.zone_id) &
+            (EnvironmentReport.data_coleta == subquery.c.max_data)
+        )
+        .all()
+    )
+
+    zonas = Zone.query.all()
+    zona_map = {z.id: z for z in zonas}
+
+    resultado = []
+    for r in reports:
+        z = zona_map.get(r.zone_id)
+        resultado.append({
+            "zona_id": r.zone_id,
+            "zona_nome": z.nome if z else "Desconhecida",
+            "latitude": z.latitude if z else None,
+            "longitude": z.longitude if z else None,
+            "score_risco": r.score_risco,
+            "nivel_risco": r.nivel_risco,
+            "ultima_coleta": r.data_coleta.isoformat() if r.data_coleta else None,
+        })
+
+    return jsonify({"zonas": resultado})

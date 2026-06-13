@@ -1,82 +1,93 @@
-from datetime import datetime, timedelta
+import json
 import random
+from datetime import datetime, timedelta
 from run import db
-from models import Zone, Hospital, HospitalReport, Alert
+from models import Zone, EnvironmentReport, MalariaAlert
+from risk_engine import calcular_score
+
 
 def seed_database():
     db.drop_all()
     db.create_all()
 
-    zonas_nomes = [
-        ("Talatona", -8.915, 13.2),
-        ("Viana", -9.0, 13.3),
-        ("Cazenga", -8.83, 13.27),
+    zonas_data = [
+        {"nome": "Talatona", "lat": -8.915, "lon": 13.2, "elev": 85, "dens": 2500, "tipo": "urbana"},
+        {"nome": "Viana", "lat": -9.0, "lon": 13.3, "elev": 50, "dens": 1800, "tipo": "periurbana"},
+        {"nome": "Cazenga", "lat": -8.83, "lon": 13.27, "elev": 30, "dens": 4500, "tipo": "urbana"},
+        {"nome": "Cacuaco", "lat": -8.78, "lon": 13.38, "elev": 20, "dens": 3200, "tipo": "periurbana"},
+        {"nome": "Belas", "lat": -9.05, "lon": 13.1, "elev": 120, "dens": 800, "tipo": "rural"},
     ]
 
     zonas = []
-    for nome, lat, lon in zonas_nomes:
-        z = Zone(nome=nome, latitude=lat, longitude=lon)
-        db.session.add(z)
-        zonas.append(z)
-
-    hospitais_nomes = [
-        "Hospital Geral de Luanda",
-        "Clínica Vida Nova",
-        "Centro de Saúde Talatona",
-        "Hospital Municipal de Viana"
-    ]
-
-    hospitais = []
-    for nome in hospitais_nomes:
-        h = Hospital(nome=nome, localizacao="Luanda", contato="244900000000")
-        db.session.add(h)
-        hospitais.append(h)
-
-    db.session.commit()
-
-    doencas = ["malaria", "dengue", "colera"]
-    niveis = ["baixo", "medio", "alto"]
-
-    print("Report from hospitals...")
-    for i in range(80):
-        hospital = random.choice(hospitais)
-        zona = random.choice(zonas)
-        doenca = random.choice(doencas)
-        nivel = random.choices(niveis, weights=[0.3, 0.4, 0.3])[0]
-        casos = random.randint(1, 50)
-        data_envio = datetime.utcnow() - timedelta(days=random.randint(0, 15))
-
-        r = HospitalReport(
-            hospital_id=hospital.id,
-            zona_id=zona.id,
-            doenca=doenca,
-            nivel_risco=nivel,
-            casos_confirmados=casos,
-            observacoes=f"Simulação automática para {doenca}",
-            data_envio=data_envio
+    for z in zonas_data:
+        zone = Zone(
+            nome=z["nome"],
+            latitude=z["lat"],
+            longitude=z["lon"],
+            elevacao=z["elev"],
+            densidade_populacional=z["dens"],
+            tipo_zona=z["tipo"],
         )
-        db.session.add(r)
+        db.session.add(zone)
+        zonas.append(zone)
 
     db.session.commit()
 
-    print("Alert...")
-    for zona in zonas:
-        for doenca in doencas:
-            nivel = random.choice(niveis)
-            if nivel == "alto":  
-                a = Alert(
-                    zona_id=zona.id,
-                    doenca=doenca,
+    for zone in zonas:
+        for dias_atras in range(30, 0, -1):
+            temp_base = 24 + random.uniform(-3, 5)
+            precip = random.uniform(0, 25)
+            hum = random.uniform(45, 90)
+            agua_parada = precip > 10 or random.random() < 0.3
+            saneamento = random.randint(1, 5)
+            ndvi = random.uniform(0.1, 0.7)
+
+            score, nivel, fatores, pesos = calcular_score(
+                temperatura_media=round(temp_base, 1),
+                precipitacao=round(precip, 1),
+                humidade=round(hum, 1),
+                agua_parada=agua_parada,
+                ndvi=round(ndvi, 2),
+                saneamento=saneamento,
+            )
+
+            data_envio = datetime.utcnow() - timedelta(days=dias_atras)
+
+            report = EnvironmentReport(
+                zone_id=zone.id,
+                temperatura_media=round(temp_base, 1),
+                precipitacao=round(precip, 1),
+                humidade=round(hum, 1),
+                agua_parada=agua_parada,
+                saneamento=saneamento,
+                ndvi=round(ndvi, 2),
+                elevacao=zone.elevacao,
+                score_risco=score,
+                nivel_risco=nivel,
+                fonte="seed",
+                data_coleta=data_envio,
+            )
+            db.session.add(report)
+
+            if nivel in ("alto", "critico") and random.random() < 0.3:
+                alerta = MalariaAlert(
+                    zone_id=zone.id,
+                    score_risco=score,
                     nivel_risco=nivel,
-                    mensagem=f"Alerta de {doenca.upper()} em {zona.nome}: risco {nivel.upper()} detectado!",
-                    data_alerta=datetime.utcnow()
+                    mensagem=f"Alerta de MALÁRIA em {zone.nome}: risco {nivel.upper()} (score {score}/100)",
+                    fatores_risco=json.dumps(fatores, ensure_ascii=False),
+                    data_alerta=data_envio,
                 )
-                db.session.add(a)
+                db.session.add(alerta)
 
     db.session.commit()
-
-    print("Sucess...!")
+    print("Base de dados semeada com sucesso!")
+    print(f"Zonas: {len(zonas)}")
+    print(f"Relatórios: {EnvironmentReport.query.count()}")
+    print(f"Alertas: {MalariaAlert.query.count()}")
 
 
 if __name__ == "__main__":
-    seed_database()
+    from run import app
+    with app.app_context():
+        seed_database()

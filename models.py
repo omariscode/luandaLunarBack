@@ -1,53 +1,58 @@
-from run import db
+from app_setup import db
 from datetime import datetime
+
 
 class Zone(db.Model):
     __tablename__ = "zones"
 
     id = db.Column(db.Integer, primary_key=True)
     nome = db.Column(db.String(100), nullable=False)
-    latitude = db.Column(db.Float, nullable=True)
-    longitude = db.Column(db.Float, nullable=True)
-    data_atualizacao = db.Column(db.DateTime, default=datetime.utcnow)
+    latitude = db.Column(db.Float, nullable=False)
+    longitude = db.Column(db.Float, nullable=False)
+    elevacao = db.Column(db.Float, nullable=True)
+    densidade_populacional = db.Column(db.Integer, nullable=True)
+    tipo_zona = db.Column(db.String(20), nullable=True)
+    data_criacao = db.Column(db.DateTime, default=datetime.utcnow)
 
-    reports = db.relationship("HospitalReport", backref="zona", lazy=True)
-    alerts = db.relationship("Alert", backref="zona", lazy=True)
-
-
-class Hospital(db.Model):
-    __tablename__ = "hospitals"
-
-    id = db.Column(db.Integer, primary_key=True)
-    nome = db.Column(db.String(120), nullable=False)
-    localizacao = db.Column(db.String(200), nullable=True)
-    contato = db.Column(db.String(120), nullable=True)
-
-    reports = db.relationship("HospitalReport", backref="hospital", lazy=True)
+    reports = db.relationship("EnvironmentReport", backref="zone", lazy=True)
+    alerts = db.relationship("MalariaAlert", backref="zone", lazy=True)
 
 
-class HospitalReport(db.Model):
-    __tablename__ = "hospital_reports"
+class EnvironmentReport(db.Model):
+    __tablename__ = "environment_reports"
 
     id = db.Column(db.Integer, primary_key=True)
-    hospital_id = db.Column(db.Integer, db.ForeignKey("hospitals.id"), nullable=False)
-    zona_id = db.Column(db.Integer, db.ForeignKey("zones.id"), nullable=False)
+    zone_id = db.Column(db.Integer, db.ForeignKey("zones.id"), nullable=False)
 
-    doenca = db.Column(db.Enum("malaria", "dengue", "colera", name="doenca_enum"), nullable=False)
-    nivel_risco = db.Column(db.Enum("baixo", "medio", "alto", name="nivel_risco_enum"), nullable=False)
-    casos_confirmados = db.Column(db.Integer, nullable=False, default=0)
+    temperatura_media = db.Column(db.Float, nullable=True)
+    temperatura_min = db.Column(db.Float, nullable=True)
+    temperatura_max = db.Column(db.Float, nullable=True)
+    precipitacao = db.Column(db.Float, nullable=True)
+    humidade = db.Column(db.Float, nullable=True)
 
-    observacoes = db.Column(db.Text, nullable=True)
-    data_envio = db.Column(db.DateTime, default=datetime.utcnow)
+    ndvi = db.Column(db.Float, nullable=True)
+    proximidade_agua = db.Column(db.Float, nullable=True)
+    elevacao = db.Column(db.Float, nullable=True)
+
+    agua_parada = db.Column(db.Boolean, nullable=True)
+    saneamento = db.Column(db.Integer, nullable=True)
+    lixo_acumulado = db.Column(db.Boolean, nullable=True)
+
+    score_risco = db.Column(db.Float, nullable=True)
+    nivel_risco = db.Column(db.String(20), nullable=True)
+
+    data_coleta = db.Column(db.DateTime, default=datetime.utcnow)
+    fonte = db.Column(db.String(50), nullable=True)
 
 
-class Alert(db.Model):
-    __tablename__ = "alerts"
+class MalariaAlert(db.Model):
+    __tablename__ = "malaria_alerts"
 
     id = db.Column(db.Integer, primary_key=True)
-    zona_id = db.Column(db.Integer, db.ForeignKey("zones.id"), nullable=False)
+    zone_id = db.Column(db.Integer, db.ForeignKey("zones.id"), nullable=False)
 
-    doenca = db.Column(db.Enum("malaria", "dengue", "colera", name="alert_doenca_enum"), nullable=False)
-    nivel_risco = db.Column(db.Enum("baixo", "medio", "alto", name="alert_nivel_risco_enum"), nullable=False)
-
-    mensagem = db.Column(db.String(250), nullable=False)
+    score_risco = db.Column(db.Float, nullable=False)
+    nivel_risco = db.Column(db.String(20), nullable=False)
+    mensagem = db.Column(db.String(300), nullable=False)
+    fatores_risco = db.Column(db.Text, nullable=True)
     data_alerta = db.Column(db.DateTime, default=datetime.utcnow)
